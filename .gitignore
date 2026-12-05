@@ -1,0 +1,11 @@
+# build output
+dist/
+build/
+*.spec
+__pycache__/
+*.pyc
+
+# personal data - never commit
+pins.zip
+data.json
+images/
