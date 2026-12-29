@@ -458,24 +458,33 @@ def set_image_clipboard(path):
 # Card list (scrollable)
 # ============================================================================
 class CardList(tk.Frame):
+    """The clips are drawn straight onto one canvas. Building widgets for every card instead means hundreds
+    of native windows to rebuild on each search keystroke - about a second with 30-50 clips."""
+
     def __init__(self, master, app):
         super().__init__(master, bg=BG)
         self.app = app
-        self.cards = {}
-        self.wrap = 340
+        self.cards = {}             # id(item) -> where and how it is drawn
+        self.groups, self.empty_text = [], ""
+        self.width, self.height = 460, 0
+        self.hover = None           # (card key, "card" | "star" | "close")
         self.drag = None
         self.line = None
         self.auto_id = None
-        self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0, takefocus=True)
+        # a small requested height: in a short window the list shrinks, not the buttons under it
+        self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0, takefocus=True, height=60)
         self.sb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=self.sb.set)
         self.sb.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.inner = tk.Frame(self.canvas, bg=BG)
-        self.win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
-        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", self._on_resize)
         self.canvas.bind("<FocusIn>", lambda e: self.app.ensure_selection())
+        self.canvas.bind("<Button-1>", self._press)
+        self.canvas.bind("<Double-Button-1>", self._double)
+        self.canvas.bind("<B1-Motion>", self._drag_motion)
+        self.canvas.bind("<ButtonRelease-1>", self._drag_end)
+        self.canvas.bind("<Motion>", lambda e: self._set_hover(self._hit(e.x, e.y)))
+        self.canvas.bind("<Leave>", lambda e: self._set_hover(None))
         for seq, fn in (("<Up>", app.key_up), ("<Down>", app.key_down), ("<Return>", app.paste_selected),
                         ("<Delete>", app.delete_selected), ("<Key-p>", app.toggle_pin),
                         ("<Key-e>", app.edit_selected), ("<Control-c>", app.copy_selected),
@@ -493,84 +502,79 @@ class CardList(tk.Frame):
         while w is not None:
             if w is self:
                 self.canvas.yview_scroll(-step * 2, "units")
+                self._set_hover(self._hit(e.x_root - self.canvas.winfo_rootx(),
+                                          e.y_root - self.canvas.winfo_rooty()))
                 return
             w = w.master
 
     def _on_resize(self, e):
-        self.canvas.itemconfigure(self.win, width=e.width)
-        wrap = max(160, e.width - 150)
-        if abs(wrap - self.wrap) > 20:
-            self.wrap = wrap
-            for c in self.cards.values():
-                for w in c["wrapw"]:
-                    w.configure(wraplength=wrap)
+        if e.width != self.width:
+            self.width = e.width
+            self._draw(keep_scroll=True)
+        else:
+            self._set_region()
+
+    def _set_region(self):
+        self.canvas.configure(scrollregion=(0, 0, self.width, max(self.height, self.canvas.winfo_height())))
 
     # ---- drawing ----------------------------------------------------------
     def render(self, groups, empty_text, keep_scroll=False):
-        pos = self.canvas.yview()[0]
-        for w in self.inner.winfo_children():
-            w.destroy()
-        self.cards = {}
-        if not any(rows for _, _, rows in groups):
-            tk.Label(self.inner, text=empty_text, bg=BG, fg=MUTED, font=(FONT, 10), justify="center",
-                     pady=60).pack(fill="x")
-        for title, color, rows in groups:
+        self.groups, self.empty_text = groups, empty_text
+        self._draw(keep_scroll)
+
+    def _draw(self, keep_scroll):
+        cv = self.canvas
+        pos = cv.yview()[0]
+        cv.delete("all")
+        self.cards, self.hover, self.line = {}, None, None
+        width = self.width - 6
+        badge_w = tkfont.Font(family=MONO, size=12, weight="bold").measure("00")
+        y = 0
+        if not any(rows for _, _, rows in self.groups):
+            cv.create_text(width // 2, 70, text=self.empty_text, fill=MUTED, font=(FONT, 10), justify="center")
+            y = 140
+        for title, color, rows in self.groups:
             if not rows:
                 continue
-            head = tk.Frame(self.inner, bg=BG)
-            head.pack(fill="x", pady=(10, 4), padx=(0, 6))
-            tk.Label(head, text=title.upper(), fg=color, bg=BG, font=(FONT, 8, "bold")).pack(side="left")
-            tk.Label(head, text=f"  {len(rows)}", fg=MUTED, bg=BG, font=(FONT, 8)).pack(side="left")
-            tk.Frame(head, bg=LINE, height=1).pack(side="left", fill="x", expand=True, padx=(8, 0))
+            y += 18
+            head = cv.create_text(0, y, text=title.upper(), fill=color, font=(FONT, 8, "bold"), anchor="w")
+            count = cv.create_text(cv.bbox(head)[2], y, text=f"  {len(rows)}", fill=MUTED, font=(FONT, 8),
+                                   anchor="w")
+            cv.create_line(cv.bbox(count)[2] + 8, y, width, y, fill=LINE)
+            y += 12
             for slot, item in rows:
-                self._card(slot, item)
-        self.inner.update_idletasks()
-        self.canvas.yview_moveto(pos if keep_scroll else 0)
+                y = self._card(slot, item, y + 3, width, badge_w) + 3
+        self.height = y
+        self._set_region()
+        cv.yview_moveto(pos if keep_scroll else 0)
 
-    def _card(self, slot, item):
-        key = id(item)
-        pinned = item.get("pinned", False)
-        card = tk.Frame(self.inner, bg=CARD, cursor="hand2")
-        card.pack(fill="x", padx=(0, 6), pady=3)
-        bar = tk.Frame(card, width=4, bg=CARD)
-        bar.pack(side="left", fill="y")
-        badge = tk.Label(card, text=str(slot) if slot <= 9 else "", width=2, bg=CARD, fg=ACCENT,
-                         font=(MONO, 12, "bold"))
-        badge.pack(side="left", padx=(8, 4))
+    def _card(self, slot, item, y, width, badge_w):
+        """Draw one card with its top at y, return its bottom."""
+        cv = self.canvas
+        rect = cv.create_rectangle(0, y, width, y, width=0)
+        x = 16 + badge_w
+        wrap = max(120, width - x - 62)
+        cy = y + 9
 
-        right = tk.Frame(card, bg=CARD)
-        right.pack(side="right", padx=(0, 8))
-        star = tk.Label(right, text="★" if pinned else "☆", bg=CARD, cursor="hand2",
-                        fg=GOLD if pinned else MUTED, font=(FONT, 13))
-        star.pack(side="left", padx=2)
-        close = tk.Label(right, text="✕", bg=CARD, fg=MUTED, cursor="hand2", font=(FONT, 10))
-        close.pack(side="left", padx=2)
-        star.bind("<Button-1>", lambda e: self.app.root.after(1, lambda: self.app.toggle_pin(item)))
-        close.bind("<Button-1>", lambda e: self.app.root.after(1, lambda: self.app.delete_selected(item)))
-        close.bind("<Enter>", lambda e: close.configure(fg=DANGER))
-        close.bind("<Leave>", lambda e: close.configure(fg=MUTED))
+        def put(text, font, fill):
+            nonlocal cy
+            drawn = cv.create_text(x, cy, text=text, font=font, fill=fill, anchor="nw", width=wrap)
+            cy = cv.bbox(drawn)[3] + 2
 
-        body = tk.Frame(card, bg=CARD)
-        body.pack(side="left", fill="x", expand=True, pady=7)
         title = (item.get("title") or "").strip()
-        tl = None
         if title:
-            tl = tk.Label(body, text=title, bg=CARD, fg=FG, font=(FONT, 11, "bold"), justify="left",
-                          anchor="w", wraplength=self.wrap)
-            tl.pack(fill="x")
+            put(title, (FONT, 11, "bold"), FG)
         ph = self.app.photo(item, 320, 64) if item.get("image") else None
-        if item.get("image"):
-            text = tk.Label(body, bg=CARD, anchor="w", **({"image": ph[0]} if ph else
-                                                             {"text": "[image file missing]", "fg": DANGER}))
-            text.pack(anchor="w", pady=(3, 0))
+        if ph:
+            cv.create_image(x, cy + 1, image=ph[0], anchor="nw")
+            cy += ph[0].height() + 4
+        elif item.get("image"):
+            put("[image file missing]", (FONT, 10), DANGER)
         else:
             limit = 80 if title else 120
             one = plain(item["text"])
             one = one[:limit] + "…" if len(one) > limit else one
-            text = tk.Label(body, text=one, bg=CARD, fg=MUTED if title else FG, font=(FONT, 9 if title else 10),
-                            justify="left", anchor="w", wraplength=self.wrap)
-            text.pack(fill="x")
-        extra = [tl] if tl else []
+            put(one, (FONT, 9 if title else 10), MUTED if title else FG)
         ts = item.get("ts", 0)
         stamp = time.strftime("%H:%M" if time.strftime("%F", time.localtime(ts)) == time.strftime("%F")
                               else "%d %b %H:%M", time.localtime(ts))
@@ -581,57 +585,96 @@ class CardList(tk.Frame):
             info = f"{stamp}  ·  {len(item['text'])} chars" + (f"  ·  {lines} lines" if lines > 1 else "")
         if item.get("manual"):
             info += "  ·  snippet"
-        meta = tk.Label(body, text=info, bg=CARD, fg=MUTED, font=(FONT, 8), anchor="w")
-        meta.pack(fill="x")
+        put(info, (FONT, 8), MUTED)
 
-        self.cards[key] = {"item": item, "bar": bar, "star": star, "wrapw": [text] + extra,
-                           "bg": [card, badge, right, star, close, body, text, meta] + extra}
-        for w in (card, bar, badge, body, text, meta, *extra):
-            w.bind("<Button-1>", lambda e, it=item: self.app.select(it, focus=True))
-            w.bind("<Button-1>", lambda e, it=item: self._drag_press(e, it), add="+")
-            w.bind("<B1-Motion>", lambda e, it=item: self._drag_motion(e, it))
-            w.bind("<ButtonRelease-1>", lambda e, it=item: self._drag_end(e, it))
-            w.bind("<Double-Button-1>", lambda e: self.app.paste_selected())
-        for w in (card, bar, badge, right, star, close, body, text, meta, *extra):
-            w.bind("<Enter>", lambda e, k=key: self.paint(k, True), add="+")
-            w.bind("<Leave>", lambda e, k=key: self.paint(k, False), add="+")
-        self.paint(key)
+        bottom = cy + 7
+        middle = (y + bottom) // 2
+        cv.coords(rect, 0, y, width, bottom)
+        bar = cv.create_rectangle(0, y, 4, bottom, width=0)
+        cv.create_text(12 + badge_w // 2, middle, text=str(slot) if slot <= 9 else "", fill=ACCENT,
+                       font=(MONO, 12, "bold"))
+        star = cv.create_text(width - 40, middle, font=(FONT, 13))
+        close = cv.create_text(width - 17, middle, text="✕", font=(FONT, 10))
+        self.cards[id(item)] = {"item": item, "y0": y, "y1": bottom, "rect": rect, "bar": bar,
+                                "star": star, "close": close}
+        self.paint(id(item))
+        return bottom
 
-    def paint(self, key, hover=False):
+    def paint(self, key):
         c = self.cards.get(key)
         if not c:
             return
-        item = c["item"]
-        sel = item is self.app.sel
-        bg = CARD_SEL if sel else (CARD_HOVER if hover else CARD)
-        for w in c["bg"]:
-            w.configure(bg=bg)
-        c["bar"].configure(bg=ACCENT if sel else (GOLD if item.get("pinned") else bg))
-        c["star"].configure(fg=GOLD if item.get("pinned") else MUTED)
+        cv, item = self.canvas, c["item"]
+        sel, pinned = item is self.app.sel, item.get("pinned")
+        zone = self.hover[1] if self.hover and self.hover[0] == key else None
+        bg = CARD_SEL if sel else (CARD_HOVER if zone else CARD)
+        cv.itemconfigure(c["rect"], fill=bg)
+        cv.itemconfigure(c["bar"], fill=ACCENT if sel else (GOLD if pinned else bg))
+        cv.itemconfigure(c["star"], text="★" if pinned else "☆", fill=GOLD if pinned else MUTED)
+        cv.itemconfigure(c["close"], fill=DANGER if zone == "close" else MUTED)
 
     def repaint_all(self):
         for k in self.cards:
             self.paint(k)
 
-    # ---- drag to reorder -----------------------------------------------------
-    def _drag_press(self, e, item):
-        self.drag = {"item": item, "y0": e.y_root, "y": e.y_root, "active": False, "warned": False}
+    # ---- mouse --------------------------------------------------------------
+    def _hit(self, x, y):
+        """(card key, "card" | "star" | "close") under a point of the visible canvas, or None."""
+        cv, y = self.canvas, self.canvas.canvasy(y)
+        for key, c in self.cards.items():
+            if c["y0"] <= y < c["y1"] and 0 <= x < self.width - 6:
+                for zone in ("star", "close"):
+                    x0, y0, x1, y1 = cv.bbox(c[zone])
+                    if x0 - 3 <= x <= x1 + 3 and y0 - 3 <= y <= y1 + 3:
+                        return key, zone
+                return key, "card"
+        return None
 
+    def _set_hover(self, hit):
+        if hit == self.hover:
+            return
+        old, self.hover = self.hover, hit
+        self.canvas.configure(cursor="hand2" if hit else "")
+        for h in (old, hit):
+            if h:
+                self.paint(h[0])
+
+    def _press(self, e):
+        hit = self._hit(e.x, e.y)
+        if not hit:
+            return
+        item = self.cards[hit[0]]["item"]
+        if hit[1] == "star":
+            self.app.root.after(1, lambda: self.app.toggle_pin(item))
+        elif hit[1] == "close":
+            self.app.root.after(1, lambda: self.app.delete_selected(item))
+        else:
+            self.app.select(item, focus=True)
+            self.drag = {"item": item, "y0": e.y_root, "y": e.y_root, "active": False, "warned": False}
+
+    def _double(self, e):
+        hit = self._hit(e.x, e.y)
+        if hit and hit[1] == "card":
+            self.app.paste_selected()
+        elif hit:
+            self._press(e)          # two quick clicks on the star or the cross are still two clicks
+
+    # ---- drag to reorder -----------------------------------------------------
     def _target(self, y_root):
         """(reference item, drop after it?, line y) for a pointer position."""
-        y = y_root - self.inner.winfo_rooty()
-        rows = [(it, self.cards[id(it)]["bar"].master) for it in self.app.visible if id(it) in self.cards]
-        for it, card in rows:
-            if y < card.winfo_y() + card.winfo_height() / 2:
-                return it, False, max(0, card.winfo_y() - 3)
+        y = self.canvas.canvasy(y_root - self.canvas.winfo_rooty())
+        rows = [(it, self.cards[id(it)]) for it in self.app.visible if id(it) in self.cards]
+        for it, c in rows:
+            if y < (c["y0"] + c["y1"]) / 2:
+                return it, False, max(0, c["y0"] - 3)
         if rows:
-            it, card = rows[-1]
-            return it, True, card.winfo_y() + card.winfo_height() + 1
+            it, c = rows[-1]
+            return it, True, c["y1"] + 1
         return None, False, 0
 
-    def _drag_motion(self, e, item):
+    def _drag_motion(self, e):
         d = self.drag
-        if not d or d["item"] is not item:
+        if not d:
             return
         d["y"] = e.y_root
         if not d["active"]:
@@ -643,15 +686,19 @@ class CardList(tk.Frame):
                     self.app.status.set("Clear the search to rearrange clips")
                 return
             d["active"] = True
-            self.line = tk.Frame(self.inner, bg=ACCENT, height=3)
             self.app.status.set("Drop it where you want it  -  drop into Pinned to pin")
             self._autoscroll()
         self._update_line()
 
     def _update_line(self):
         d = self.drag
-        if d and d["active"] and self.line is not None:
-            self.line.place(x=0, y=self._target(d["y"])[2], relwidth=1)
+        if not d or not d["active"]:
+            return
+        if self.line is None:
+            self.line = self.canvas.create_rectangle(0, 0, 0, 0, fill=ACCENT, width=0)
+        y = self._target(d["y"])[2]
+        self.canvas.coords(self.line, 0, y, self.width - 6, y + 3)
+        self.canvas.tag_raise(self.line)
 
     def _autoscroll(self):
         if self.auto_id:
@@ -670,28 +717,26 @@ class CardList(tk.Frame):
             self._update_line()
         self.auto_id = self.after(50, self._autoscroll)
 
-    def _drag_end(self, e, item):
+    def _drag_end(self, e):
         d, self.drag = self.drag, None
-        if not d or not d["active"] or d["item"] is not item:
+        if not d or not d["active"]:
             return
         if self.auto_id:
             self.after_cancel(self.auto_id)
             self.auto_id = None
         if self.line is not None:
-            self.line.destroy()
+            self.canvas.delete(self.line)
             self.line = None
         ref, after, _ = self._target(e.y_root)
-        # the widgets are about to be rebuilt: let this event finish first
-        self.after(1, lambda: self.app.move_item(item, ref, after))
+        # the list is about to be redrawn: let this event finish first
+        self.after(1, lambda: self.app.move_item(d["item"], ref, after))
 
     def ensure_visible(self, item):
         c = self.cards.get(id(item))
         if not c:
             return
-        card = c["bar"].master
-        self.inner.update_idletasks()
-        top, bottom = card.winfo_y(), card.winfo_y() + card.winfo_height()
-        total = max(1, self.inner.winfo_height())
+        top, bottom = c["y0"], c["y1"]
+        total = max(1, self.height, self.canvas.winfo_height())
         vtop = self.canvas.canvasy(0)
         vh = self.canvas.winfo_height()
         if top < vtop:
@@ -1068,6 +1113,15 @@ class App:
         self.search.bind("<Down>", lambda e: self.search_down())
         self.search.bind("<Return>", lambda e: self.paste_selected())
 
+        # packed before the list and the preview, so a short window squeezes those and keeps the buttons
+        acts = tk.Frame(page, bg=BG)
+        acts.pack(side="bottom", fill="x", pady=(8, 10), **pad)
+        button(acts, "Paste", self.paste_selected, bg=ACCENT, hover="#9078ff", fg="#ffffff", padx=22).pack(side="left")
+        button(acts, "Copy", self.copy_selected).pack(side="left", padx=6)
+        button(acts, "Pin", self.toggle_pin).pack(side="left")
+        button(acts, "Edit", self.edit_selected).pack(side="left", padx=6)
+        button(acts, "Delete", self.delete_selected, fg=DANGER).pack(side="left")
+
         self.list = CardList(page, self)
         self.list.pack(fill="both", expand=True, padx=(16, 10))
 
@@ -1078,13 +1132,6 @@ class App:
         self.preview.pack(fill="x", **pad)
         setup_markdown_tags(self.preview)
 
-        acts = tk.Frame(page, bg=BG)
-        acts.pack(fill="x", pady=(8, 10), **pad)
-        button(acts, "Paste", self.paste_selected, bg=ACCENT, hover="#9078ff", fg="#ffffff", padx=22).pack(side="left")
-        button(acts, "Copy", self.copy_selected).pack(side="left", padx=6)
-        button(acts, "Pin", self.toggle_pin).pack(side="left")
-        button(acts, "Edit", self.edit_selected).pack(side="left", padx=6)
-        button(acts, "Delete", self.delete_selected, fg=DANGER).pack(side="left")
         return page
 
     def show_page(self, key):
